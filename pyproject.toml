@@ -7,7 +7,7 @@ name = "data-load-monitor"
 version = "0.1.0"
 description = "Monitor daily data loads for freshness, volume, schema, completeness and distribution problems, and use AI to explain the likely cause in plain English."
 requires-python = ">=3.10"
-dependencies = ["pandas", "duckdb", "anthropic", "python-dotenv"]
+dependencies = ["pandas", "numpy","duckdb", "anthropic", "python-dotenv"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
