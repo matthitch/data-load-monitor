@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
+from typing import Any
 
-from data_load_monitor.checks import CheckResult
+import anthropic
+
+from data_load_monitor import config
+from data_load_monitor.checks import FAIL, WARN, CheckResult
+from data_load_monitor.loader import DayProfile
+
+log = logging.getLogger(__name__)
 
 # When several checks fail, the first one in this list is treated as the root cause.
 PRIORITY = [
@@ -131,3 +140,103 @@ def summarize_rules(load_date: date, results: list[CheckResult]) -> IncidentSumm
     if others:
         what += f" Also failed: {', '.join(others)}."
     return IncidentSummary(load_date, what, cause, confidence, step, source="rules")
+
+
+# ---------------------------------------------------------------------------
+# AI summary
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """You are on call for a data team that runs a daily e-commerce orders load.
+You get the results of automated quality checks for one day, plus aggregate metrics
+for recent days. Write a short incident summary for the data team.
+
+- Say what broke in one or two plain-English sentences, with the key numbers.
+- Give the most likely cause. Use the recent history to tell a one-off from a trend.
+- Rate your confidence high, medium or low, based on how clearly the evidence points
+  to that cause.
+- Suggest one concrete next step an analyst can take today.
+When several checks fail, explain how they connect rather than listing each one.
+Avoid jargon. Keep each field under 50 words."""
+
+OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "what_broke": {"type": "string"},
+        "likely_cause": {"type": "string"},
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "next_step": {"type": "string"},
+    },
+    "required": ["what_broke", "likely_cause", "confidence", "next_step"],
+    "additionalProperties": False,
+}
+
+
+def profile_metrics(p: DayProfile) -> dict[str, Any]:
+    """Aggregate metrics for one day. No row-level or customer data."""
+    return {
+        "date": p.load_date.isoformat(),
+        "weekday": p.load_date.strftime("%A"),
+        "file_found": p.file_found,
+        "row_count": p.row_count,
+        "columns": list(p.columns),
+        "null_rates": {k: round(v, 4) for k, v in p.null_rates.items() if v},
+        "duplicate_rate": p.dup_rate,
+        "region_counts": p.region_counts,
+        "median_amount": p.median_amount,
+        "median_quantity": p.median_quantity,
+    }
+
+
+def build_prompt(
+    results: list[CheckResult], profile: DayProfile, history: list[DayProfile]
+) -> str:
+    """Describe today's checks and recent history as JSON for the model."""
+    flagged = [asdict(r) for r in results if r.status in (FAIL, WARN)]
+    payload = {
+        "load_date": profile.load_date.isoformat(),
+        "flagged_checks": flagged,
+        "today": profile_metrics(profile),
+        "recent_passed_days": [profile_metrics(h) for h in history[-config.THRESHOLDS.trailing_days:]],
+    }
+    return "Checks and metrics for today's load:\n\n" + json.dumps(payload, indent=1, default=str)
+
+
+def summarize_ai(
+    results: list[CheckResult],
+    profile: DayProfile,
+    history: list[DayProfile],
+    client: anthropic.Anthropic,
+) -> IncidentSummary:
+    """Ask Claude for a summary. Raises on API errors or bad output."""
+    model = config.model_name()
+    response = client.messages.create(
+        model=model,
+        max_tokens=4000,
+        system=SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": build_prompt(results, profile, history)}],
+        output_config={"effort": "low", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
+    )
+    if response.stop_reason != "end_turn":
+        raise ValueError(f"Model stopped early: {response.stop_reason}")
+    text = next(b.text for b in response.content if b.type == "text")
+    data = json.loads(text)
+    return IncidentSummary(
+        profile.load_date, data["what_broke"], data["likely_cause"], data["confidence"],
+        data["next_step"], source="ai", model=model,
+    )
+
+
+def summarize(
+    results: list[CheckResult],
+    profile: DayProfile,
+    history: list[DayProfile],
+    client: anthropic.Anthropic | None = None,
+) -> IncidentSummary:
+    """Use Claude when a key is set, otherwise (or on any error) use the rules."""
+    if client is None and not config.has_api_key():
+        return summarize_rules(profile.load_date, results)
+    try:
+        return summarize_ai(results, profile, history, client or anthropic.Anthropic())
+    except (anthropic.APIError, ValueError, KeyError, StopIteration) as err:
+        log.warning("AI summary failed (%s: %s). Using rule-based summary.", type(err).__name__, err)
+        return summarize_rules(profile.load_date, results)
